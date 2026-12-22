@@ -1,0 +1,18 @@
+services:
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.6.3
+    x-memoire: 1024
+    x-disque: 20Gi
+    ports: ["8000:8000"]
+    volumes: ["./donnees:/usr/src/paperless/data", "./documents:/usr/src/paperless/media", "./a-ranger:/usr/src/paperless/consume"]
+    environment:
+      PAPERLESS_REDIS: redis://file:6379
+      PAPERLESS_URL: "https://${ADRESSE}"
+      PAPERLESS_SECRET_KEY: "${PAPERLESS_SECRET_KEY}"
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: "${PAPERLESS_ADMIN_PASSWORD}"
+      PAPERLESS_OCR_LANGUAGE: fra
+      PAPERLESS_TIME_ZONE: Europe/Paris
+  file:
+    image: docker.io/valkey/valkey:9.2.2-alpine
+    x-memoire: 128

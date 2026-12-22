@@ -1,0 +1,15 @@
+# SQLite: one container, for one household. The community build, all of it free software.
+services:
+  photoprism:
+    image: photoprism/photoprism:261029-ce
+    x-memoire: 2048
+    x-disque: 100Gi
+    ports: ["2342:2342"]
+    volumes: ["./photos:/photoprism/originals", "./reglages:/photoprism/storage"]
+    environment:
+      PHOTOPRISM_ADMIN_USER: admin
+      PHOTOPRISM_ADMIN_PASSWORD: "${PHOTOPRISM_ADMIN_PASSWORD}"
+      PHOTOPRISM_SITE_URL: "https://${ADRESSE}/"
+      PHOTOPRISM_DISABLE_TLS: "true"
+      PHOTOPRISM_DATABASE_DRIVER: sqlite
+      PHOTOPRISM_DEFAULT_LOCALE: fr

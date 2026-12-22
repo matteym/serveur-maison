@@ -1,0 +1,7 @@
+services:
+  memos:
+    image: docker.io/neosmemo/memos:26.11.3
+    x-memoire: 256
+    x-disque: 5Gi
+    ports: ["5230:5230"]
+    volumes: ["./notes:/var/opt/memos"]

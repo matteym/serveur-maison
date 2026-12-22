@@ -1,0 +1,22 @@
+# From github.com/immich-app/immich, docker/docker-compose.yml, v4.0.1. The machine-learning cache is a volume: 2 GB of models.
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:v4.0.1
+    x-memoire: 2048
+    x-disque: 100Gi
+    ports: ["2283:2283"]
+    volumes: ["./photos:/data"]
+    environment: {DB_HOSTNAME: database, DB_USERNAME: postgres, DB_DATABASE_NAME: immich, DB_PASSWORD: "${DB_PASSWORD}", REDIS_HOSTNAME: redis}
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:v4.0.1
+    x-memoire: 2048
+    volumes: ["modeles:/cache"]
+  redis:
+    image: docker.io/valkey/valkey:9.2.2-alpine
+    x-memoire: 128
+  database:
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+    x-memoire: 1024
+    x-disque: 10Gi
+    environment: {POSTGRES_USER: postgres, POSTGRES_DB: immich, POSTGRES_PASSWORD: "${DB_PASSWORD}", POSTGRES_INITDB_ARGS: --data-checksums}
+    volumes: ["base:/var/lib/postgresql/data"]

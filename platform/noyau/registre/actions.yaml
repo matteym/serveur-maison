@@ -1,0 +1,90 @@
+# Every action an agent can ask for, declared once: parameters, risk, and the one Kubernetes call the kernel makes.
+# An action without a call (`chemin`) is left to the server: the workshop (../../agents/atelier/) or the factory (../../usine/).
+# risque: R0 done at once and written down (the owner's choice, docs/architecture.md §8.3), R1 the owner's yes, R2 the
+# owner's yes with Face ID or a fingerprint, R3 two people (blocked: there is one).
+# plafond: the most it may spend, in euros, each time (`fois`) and in a month (`mois`).
+# espaces: the only namespaces it reaches; the kernel's own Kubernetes rights repeat the same limits (droits.yaml).
+redemarrer:
+  description: Redémarre une application du cluster (nouveaux pods, mêmes réglages).
+  risque: R0
+  espaces: [hub, chat, litellm, opencode, penpot, infra-mcp, agentgateway]
+  parametres: {espace: nom, application: nom}
+  methode: PATCH
+  chemin: /apis/apps/v1/namespaces/{espace}/deployments/{application}
+  corps: '{"spec":{"template":{"metadata":{"annotations":{"noyau/redemarre":"{decision}"}}}}}'
+echelle:
+  description: Change le nombre de copies d'une application (0 l'arrête, 3 au plus).
+  risque: R0
+  espaces: [hub, chat, opencode] # their manifests give no `replicas`, or Flux would undo it
+  parametres: {espace: nom, application: nom, copies: "0-3"}
+  methode: PATCH
+  chemin: /apis/apps/v1/namespaces/{espace}/deployments/{application}/scale
+  corps: '{"spec":{"replicas":{copies}}}'
+  avant: /spec/replicas
+creer_agent:
+  description: Crée un agent avec son sujet dans la conversation, son rôle et ses outils de lecture.
+  risque: R0
+  parametres: {nom: agent, role: texte, outils: outils}
+# The applications (platform/applications/): the workshop does them, and says how it ended (`dire`).
+installer_app:
+  description: Installe une application du catalogue (photos, mail, gestion, papiers...), privée, sur Tailscale.
+  risque: R1
+  dire: true
+  parametres: {application: catalogue}
+remplacer_app:
+  description: Installe une application à la place d'une autre qui répond au même besoin. L'ancienne est arrêtée, ses données gardées, rien n'est recopié.
+  risque: R1
+  dire: true
+  parametres: {ancienne: nom, nouvelle: catalogue}
+cloner_app:
+  description: "Prépare une application depuis n'importe quel dépôt GitHub : dit ce qu'elle demande et donne le numéro de la demande de fusion, ne met rien en service."
+  risque: R0 # a pull request nobody merged changes nothing
+  dire: true
+  parametres: {depot: depot, nom: nom}
+publier_app:
+  description: Met en service une application préparée par cloner_app (son numéro de demande de fusion).
+  risque: R1
+  dire: true
+  parametres: {pr: "1-99999"}
+arreter_app:
+  description: Arrête une application installée par le bot, sans toucher à ses données.
+  risque: R1
+  dire: true
+  parametres: {application: nom}
+demarrer_app:
+  description: Redémarre une application arrêtée par arreter_app ou remplacer_app.
+  risque: R1
+  dire: true
+  parametres: {application: nom}
+coordonnees:
+  description: "Demande une coordonnée du propriétaire (nom, adresse, telephone, mail) pour un usage précis. Acceptée, elle se lit une fois avec lire_coordonnee."
+  risque: R1 # the value goes to the model, so to its provider: each time, the owner's yes
+  parametres: {champ: nom|adresse|telephone|mail, pour: libelle}
+chantier:
+  description: "Propose un changement pour la nuit (dix au plus par soir) : construit par l'usine s'il est validé avant 23 h."
+  risque: R1
+  usine: true # waits while the owner has paused the factory
+  soir: true # announced together in the evening list (20:00), not one by one
+  parametres: {titre: texte, fiche: texte, note: "0-100"}
+amelioration:
+  description: "Réservé au programme de l'usine : la même chose, proposée et construite par Claude, seulement pour améliorer ce qui existe."
+  risque: R1
+  usine: true
+  soir: true
+  parametres: {titre: texte, fiche: texte, note: "0-100"}
+mettre_en_service:
+  description: "Réservé au programme de l'usine : met en service un chantier construit et testé, surveille 30 minutes, annule si besoin."
+  usine: true
+  risque: R0
+  parametres: {pr: "1-99999"}
+servir_seul:
+  description: "Réservé au programme de l'usine : la même chose, pour des pages, des consignes et des horaires seulement."
+  usine: true
+  risque: R0 # the factory checks the files itself before merging
+  parametres: {pr: "1-99999"}
+# No agent has it yet: nothing pays on the server until the owner chooses a means of payment (docs/plan-restant.md).
+payer:
+  description: Paie un achat.
+  risque: R2
+  plafond: {fois: 100, mois: 400}
+  parametres: {montant: euros, beneficiaire: libelle, objet: libelle}

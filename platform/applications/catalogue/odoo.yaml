@@ -1,0 +1,12 @@
+services:
+  odoo:
+    image: docker.io/library/odoo:20.0-20261215
+    x-memoire: 1536
+    ports: ["8069:8069"]
+    volumes: ["./fichiers:/var/lib/odoo"]
+    environment: {HOST: base, USER: odoo, PASSWORD: "${DB_PASSWORD}"}
+  base:
+    image: docker.io/library/postgres:17.12-alpine
+    x-memoire: 512
+    environment: {POSTGRES_USER: odoo, POSTGRES_DB: postgres, POSTGRES_PASSWORD: "${DB_PASSWORD}"}
+    volumes: ["base:/var/lib/postgresql/data"]

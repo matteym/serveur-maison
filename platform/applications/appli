@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""An application's Docker Compose file, from the catalogue or from any GitHub repository, becomes hardened Kubernetes manifests.
+What a throwaway or hostile file could ask of the server (its disk, its network, Docker) is refused, never adapted.
+
+    appli liste                                  the catalogue
+    appli rendre NOM --vers DOSSIER              the manifests of a catalogue application, nothing else (new clusters)
+    appli ajouter NOM                            in this repository: apps/NOM, its line for Flux, its tile in the hub
+    appli cloner PROPRIETAIRE/DEPOT NOM          the same, from the Compose file of that GitHub repository's last release
+    appli arreter NOM | appli demarrer NOM       0 copies or 1; the data is never removed
+    appli place NOM                              does it fit in the memory of the machines that hold volumes?
+
+Options: --adresse NOM_DNS (this server on the tailnet), --coffre openbao|direct (where its passwords are; direct: a Secret made
+by the caller from appli.yaml, `secrets`). It never writes a password: only names. Needs python3-yaml; `cloner` needs gh.
+"""
+import argparse
+import json
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import yaml
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+REGISTER = ROOT / "platform/noyau/registre/applications.yaml"
+STORAGE = "node-restriction.kubernetes.io/storage"
+FIRST_PORT = 10443
+ICONS = {"paperless": "paperless-ngx", "actual": "actual-budget"}   # names of the dashboard-icons set
+NAME = re.compile(r"^[a-z][a-z0-9-]{1,28}[a-z0-9]$")
+SECRET = re.compile(r"(PASS|PASSWD|PASSWORD|SECRET|TOKEN|SALT|_KEY|APIKEY)$", re.I)
+VARIABLE = re.compile(r"\$(?:(\$)|\{(\w+)(?:(:?[-?])((?:[^{}]|\$\{[^{}]*\})*))?\}|(\w+))")
+CONFIG = re.compile(r"\.(ya?ml|json|toml|ini|conf|cfg|env|sh|sql|xml|js|py|crt|pem|key)$", re.I)
+COMPOSE = re.compile(r"^(?:[\w.-]+/){0,3}(?:docker-)?compose(?:[.-][\w-]+)?\.ya?ml$")
+NOT_THIS = re.compile(r"(^|[/._-])(e2e|tests?|ci|dev\w*|debug|build|local|override|examples?|benchmarks?|plugins?)([/._-]|$)", re.I)   # not the one people run
+TO_CHANGE = re.compile(r"change|replace|secret|random|example|your|insecure|xxx", re.I)   # a password left to whoever installs
+EXAMPLE = re.compile(r"(^|/)(\.env\.(example|sample|dist|template)|(example|sample|default|docker-compose)\.env)$")
+OSI = {"AGPL-3.0", "GPL-2.0", "GPL-3.0", "LGPL-2.1", "LGPL-3.0", "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MPL-2.0", "ISC", "EUPL-1.2"}
+# what a service may not ask for: each one opens the machine or the house network
+DANGER = {"privileged": "tous les droits sur la machine", "network_mode": "le réseau de la machine", "pid": "les processus de la machine", "ipc": "la mémoire partagée de la machine",
+          "devices": "le matériel de la machine", "cap_add": "des droits système en plus", "security_opt": "une protection en moins", "userns_mode": "une protection en moins",
+          "volumes_from": "les fichiers d'un autre conteneur", "extends": "un autre fichier", "secrets": "des fichiers secrets à fournir", "configs": "des fichiers à fournir"}
+
+
+class Refused(Exception):
+    """Told to the owner as it is."""
+
+
+# ── images ──
+
+# The registries asked, and where each gives its anonymous pass. A Compose file from anywhere names the host: any other name
+# could be a machine of the house, and this runs on the server.
+REGISTRIES = {"registry-1.docker.io": "auth.docker.io", "ghcr.io": "ghcr.io", "quay.io": "quay.io", "lscr.io": "ghcr.io", "registry.gitlab.com": "gitlab.com",
+              "codeberg.org": "codeberg.org", "registry.k8s.io": "registry.k8s.io", "mcr.microsoft.com": "mcr.microsoft.com", "public.ecr.aws": "public.ecr.aws", "gcr.io": "gcr.io", "docker.n8n.io": "docker.n8n.io"}
+
+
+def registry(image):
+    """Pins an image: (name@digest, user it runs as, architectures). Anonymous: public images only."""
+    ref, _, digest = image.partition("@")
+    first, _, rest = ref.partition("/")
+    host, path = (first, rest) if rest and ("." in first or ":" in first) else ("docker.io", ref)
+    name, _, tag = path.partition(":")
+    if host == "docker.io":
+        api, name = "registry-1.docker.io", name if "/" in name else f"library/{name}"
+    else:
+        api = host
+    if api not in REGISTRIES:
+        raise Refused(f"image d'un registre inconnu : {host}")
+    if not re.fullmatch(r"[a-z0-9]+([._/-]+[a-z0-9]+)*", name):
+        raise Refused(f"nom d'image impossible : {image[:80]}")
+    token = {}
+
+    def get(path):
+        request = urllib.request.Request(f"https://{api}/v2/{name}/{path}", headers={**token, "accept": ", ".join(
+            f"application/vnd.{t}+json" for t in ("oci.image.index.v1", "docker.distribution.manifest.list.v2", "oci.image.manifest.v1", "docker.distribution.manifest.v2"))})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as r:
+                return json.load(r), r.headers.get("docker-content-digest")
+        except urllib.error.HTTPError as e:
+            ask = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("www-authenticate", "")))
+            if e.code != 401 or token or urllib.parse.urlsplit(ask.get("realm", ""))[:2] != ("https", REGISTRIES[api]):
+                raise Refused(f"image introuvable ou privée : {image} ({e.code})")
+            with urllib.request.urlopen(f"{ask['realm']}?service={ask.get('service', '')}&scope=repository:{name}:pull", timeout=30) as r:
+                d = json.load(r)
+            token["authorization"] = "Bearer " + (d.get("token") or d["access_token"])
+            return get(path)
+
+    try:
+        top, found = get(f"manifests/{digest or tag or 'latest'}")
+        digest, archs = digest or found, ["amd64"]
+        if "manifests" in top:
+            real = [m for m in top["manifests"] if m.get("platform", {}).get("os") == "linux"]
+            archs = sorted({m["platform"]["architecture"] for m in real})
+            top, _ = get("manifests/" + next((m for m in real if m["platform"]["architecture"] == "amd64"), real[0])["digest"])
+        user = (get("blobs/" + top["config"]["digest"])[0].get("config") or {}).get("User", "")
+    except (OSError, KeyError, IndexError, ValueError) as e:
+        raise Refused(f"image illisible : {image} ({type(e).__name__})")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+        raise Refused(f"image sans empreinte : {image}")
+    return f"{ref}@{digest}", user, archs
+
+
+# ── from Compose to Kubernetes ──
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-") or "data"
+
+
+def words(value):
+    return shlex.split(value) if isinstance(value, str) else [str(v) for v in value or []]
+
+
+def pairs(value):
+    """Compose writes a map or a list of NAME=VALUE."""
+    if isinstance(value, dict):
+        return {k: "" if v is None else str(v).lower() if isinstance(v, bool) else str(v) for k, v in value.items()}
+    return dict((v.split("=", 1) + [""])[:2] for v in value or [])
+
+
+class Application:
+    """`given`: the values of the variables that are not secret (an example.env, ADRESSE)."""
+
+    def __init__(self, name, compose, given=None, pin=registry, vault="openbao", copies=1):
+        if not NAME.match(name):
+            raise Refused("nom : 3 à 30 lettres minuscules, chiffres ou tirets")
+        self.name, self.given, self.pin, self.vault, self.copies = name, given or {}, pin, vault, copies
+        self.space = f"app-{name}"
+        self.secrets, self.volumes, self.images, self.warnings = set(), {}, [], []
+        self.memory, self.port, self.archs = 0, None, None
+        services = (compose or {}).get("services")
+        if not isinstance(services, dict) or not services:
+            raise Refused("ce fichier Compose ne décrit aucun service")
+        if len(services) > 12:
+            raise Refused("plus de 12 services : trop gros pour une installation automatique")
+        self.names = {s: slug(s) for s in services}
+        self.shared = {}
+        for s, d in services.items():
+            for v in d.get("volumes") or []:
+                if (m := self.volume(s, v)) and m[0]:
+                    self.shared.setdefault(m[0], set()).add(s)
+        published = [s for s, d in services.items() if d.get("ports")]
+        if not published:
+            raise Refused("aucun service n'ouvre de port : rien à afficher")
+        self.front = published[0]
+        if len(published) > 1:
+            self.warnings.append(f"seul « {self.front} » est joignable, pas {', '.join(published[1:])}")
+        self.docs = [d for s, body in services.items() for d in self.service(s, body)]
+
+    def fill(self, text, where, secret=True):
+        """${VAR} and its variants. A secret becomes $(VAR), which Kubernetes replaces when the container starts."""
+        used = []
+
+        def one(m):
+            if m[1]:
+                return "\0"
+            var = m[2] or m[5]
+            if SECRET.search(var) and secret and not (m[3] or "").endswith("-"):
+                used.append(var)
+                return f"$({var})"
+            value = self.given.get(var, "")
+            if value or (var in self.given and not (m[3] or "").startswith(":")):
+                return value
+            if (m[3] or "").endswith("-"):
+                return self.fill(m[4], where, secret)[0]
+            raise Refused(f"{where} : la variable {var} n'a pas de valeur")
+        # `$(` written by the file itself is text, never one of our secrets: Kubernetes reads `$$(` as `$(`
+        out = VARIABLE.sub(one, re.sub(r"(?<!\$)\$\(", "\0(", str(text).replace("\0", ""))).replace("\0(", "$$(").replace("\0", "$")
+        self.secrets.update(used)
+        return out, used
+
+    def volume(self, service, v):
+        """(claim or None for a temporary one, path in the container, read only), or None when it is of no use here."""
+        if isinstance(v, dict):
+            kind, source, target, ro = v.get("type", "volume"), v.get("source", ""), v.get("target", ""), bool(v.get("read_only"))
+            if kind == "tmpfs":
+                return None, target, False
+        else:
+            text = self.fill(v, service, secret=False)[0]
+            source, _, rest = text.partition(":")
+            target, _, mode = rest.partition(":")
+            ro = "ro" in mode.split(",")
+            if not rest:
+                source, target = "", source
+        source, target = (self.fill(x, service, secret=False)[0] for x in (source, target))
+        if source in ("/etc/localtime", "/etc/timezone"):
+            return None
+        if source.startswith("/") or ".." in source.split("/"):
+            raise Refused(f"{service} demande un dossier de la machine : {source}")
+        if not target.startswith("/") or ".." in target.split("/"):
+            raise Refused(f"{service} : chemin refusé, {target or source}")
+        if CONFIG.search(source):
+            raise Refused(f"{service} attend un fichier de configuration à fournir : {source}")
+        return slug(source.lstrip("./~") or f"{service}-{target}"), target, ro
+
+    def service(self, s, d):
+        name = self.names[s]
+        for k, why in DANGER.items():
+            if d.get(k):
+                raise Refused(f"{s} demande {why} ({k})")
+        if not d.get("image"):
+            raise Refused(f"{s} doit être construit : le dépôt ne publie pas d'image")
+        image, user, archs = self.pin(self.fill(d["image"], s, secret=False)[0])
+        self.images.append(image)
+        self.archs = set(archs) if self.archs is None else self.archs & set(archs)
+
+        # the secrets come first: the values after them may use them
+        values, secrets = {}, []
+        for k, v in ({**self.given, **pairs(d.get("environment"))} if d.get("env_file") else pairs(d.get("environment"))).items():
+            if v and SECRET.search(k) and (k in self.given and v == self.given[k] or TO_CHANGE.search(v) and "$" not in v):
+                v = "${" + k + "}"
+            text, used = self.fill(v, s)
+            secrets += used
+            if text != f"$({k})":
+                values[k] = re.sub(r"(?<=[/@])([\w-]+)(?=[:/]|$)", lambda m: self.names.get(m[1], m[1]), self.names.get(text, text))
+            if SECRET.search(k) and v.lower() not in ("", "0", "1", "true", "false", "yes", "no") and not used:
+                self.warnings.append(f"mot de passe écrit dans le fichier d'origine : {k}")
+        command, args = words(d.get("entrypoint")), words(d.get("command"))
+        command, args = ([self.fill(w, s) for w in l] for l in (command, args))
+        secrets += [u for _, used in command + args for u in used]
+        env = [{"name": k, "valueFrom": {"secretKeyRef": {"name": self.name, "key": k}}} for k in sorted(set(secrets))]
+        env += [{"name": k, "value": v} for k, v in values.items()]
+
+        mounts, volumes = [], []
+        for v in [*(d.get("volumes") or []), *({"type": "tmpfs", "target": t.split(":")[0]} for t in words(d.get("tmpfs")))]:
+            if not (m := self.volume(s, v)):
+                continue
+            claim, target, ro = m
+            key = claim or slug("tmp-" + target)
+            if key not in [x["name"] for x in volumes]:
+                volumes.append({"name": key, **({"persistentVolumeClaim": {"claimName": claim}} if claim else {"emptyDir": {}})})
+            # a folder inside the volume: PostgreSQL refuses a disk that already holds `lost+found`
+            mounts.append({"name": key, "mountPath": target, **({"subPath": "data"} if claim else {}), **({"readOnly": True} if ro else {})})
+            if claim:
+                self.volumes[claim] = str(d.get("x-disque", "5Gi"))
+        kept = [v["name"] for v in volumes if "persistentVolumeClaim" in v]
+
+        memory = int(d.get("x-memoire", 512))   # MiB
+        self.memory += memory
+        who = str(d.get("user") or user or "0").split(":")
+        security = {"seccompProfile": {"type": "RuntimeDefault"}}
+        if d.get("user"):
+            if not all(w.isdigit() for w in who):
+                raise Refused(f"{s} : utilisateur {d['user']} à donner en nombres")
+            security["runAsUser"] = int(who[0])
+            security["runAsGroup"] = int(who[-1])
+        if kept and who[0] not in ("0", "root"):
+            security["fsGroup"] = int(who[-1]) if who[-1].isdigit() else 1000   # its files must be writable by it
+        labels = {"app.kubernetes.io/name": self.name, "app.kubernetes.io/component": name}
+        container = {"name": name, "image": image, **({"command": [w for w, _ in command]} if command else {}), **({"args": [w for w, _ in args]} if args else {}),
+                     "env": env, "volumeMounts": mounts,
+                     # root inside, for the many images that start as root then change user; never more outside
+                     "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"], "add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "NET_BIND_SERVICE", "SETGID", "SETUID"]}},
+                     "resources": {"requests": {"cpu": "10m", "memory": f"{memory // 4}Mi"}, "limits": {"memory": f"{memory}Mi"}}}
+        pod = {"automountServiceAccountToken": False, "enableServiceLinks": False, "securityContext": security, "containers": [container], "volumes": volumes}
+        if self.archs is not None and "arm64" not in archs:
+            pod["nodeSelector"] = {"kubernetes.io/arch": "amd64"}
+        if kept:
+            pod["nodeSelector"] = {**pod.get("nodeSelector", {}), STORAGE: "true"}
+        together = [c for c in kept if len(self.shared.get(c, ())) > 1]
+        if together:   # one disk, several pods: on the same machine
+            labels[f"volume/{together[0]}"] = "partage"
+            pod["affinity"] = {"podAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+                {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {f"volume/{together[0]}": "partage"}}}]}}
+        port = None
+        if s == self.front:
+            p = d["ports"][0]
+            port = str(p.get("target")) if isinstance(p, dict) else self.fill(p, s, secret=False)[0].split("/")[0].split(":")[-1]
+            if not port.isdigit():
+                raise Refused(f"{s} : port illisible, {p}")
+            self.port = int(port)
+            container["ports"] = [{"name": "http", "containerPort": self.port}]
+            container["readinessProbe"] = {"tcpSocket": {"port": "http"}, "periodSeconds": 10}
+        match = {k: labels[k] for k in ("app.kubernetes.io/name", "app.kubernetes.io/component")}
+        yield {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "labels": {**match, "serveur.maison/application": self.name}},
+               "spec": {"replicas": self.copies, "strategy": {"type": "Recreate"}, "selector": {"matchLabels": match}, "template": {"metadata": {"labels": labels}, "spec": pod}}}
+        # the others are only found by their name, as in Compose: no port to declare
+        yield {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name},
+               "spec": {"selector": match, **({"ports": [{"name": "http", "port": 80, "targetPort": "http"}]} if port else {"clusterIP": "None"})}}
+
+    def manifests(self):
+        meta = {"name": self.space, "labels": {"pod-security.kubernetes.io/enforce": "baseline", "serveur.maison/application": self.name}}
+        yield {"apiVersion": "v1", "kind": "Namespace", "metadata": meta}
+        # in: the server (which publishes it on the tailnet) and itself. Out: the Internet, never the house, the tailnet or the cluster
+        yield {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "cadre"}, "spec": {
+            "podSelector": {}, "policyTypes": ["Ingress", "Egress"],
+            "ingress": [{"from": [{"podSelector": {}}, {"ipBlock": {"cidr": "10.42.0.0/32"}}, {"ipBlock": {"cidr": "10.42.0.1/32"}}]}],
+            "egress": [{"to": [{"podSelector": {}}]},
+                       {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}], "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}]},
+                       {"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]}}]}]}}
+        for claim, size in sorted(self.volumes.items()):
+            # Flux never deletes it, even when the application leaves this repository
+            yield {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": claim, "annotations": {"kustomize.toolkit.fluxcd.io/prune": "disabled"}},
+                   "spec": {"accessModes": ["ReadWriteOnce"], **({"storageClassName": "openship-replicated"} if self.vault == "openbao" else {}), "resources": {"requests": {"storage": size}}}}
+        if self.secrets and self.vault == "openbao":
+            yield {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "secrets-reader"}}
+            yield {"apiVersion": "external-secrets.io/v1", "kind": "SecretStore", "metadata": {"name": "openbao"}, "spec": {"provider": {"vault": {
+                "server": "http://openbao.openbao.svc:8200", "path": "secret", "version": "v2",
+                "auth": {"kubernetes": {"mountPath": "kubernetes", "role": "apps", "serviceAccountRef": {"name": "secrets-reader"}}}}}}}
+            yield {"apiVersion": "external-secrets.io/v1", "kind": "ExternalSecret", "metadata": {"name": self.name}, "spec": {
+                "refreshInterval": "1h", "secretStoreRef": {"name": "openbao", "kind": "SecretStore"},
+                "data": [{"secretKey": k, "remoteRef": {"key": f"apps/{self.space}/{k}", "property": "value"}} for k in sorted(self.secrets)]}}
+        yield from self.docs
+
+    def write(self, folder, about):
+        folder.mkdir(parents=True, exist_ok=True)
+        docs = list(self.manifests())
+        dump = lambda d: yaml.safe_dump(d, sort_keys=False, allow_unicode=True, width=200)
+        source = f"platform/applications/appli, from {about['source']}"
+        (folder / "manifestes.yaml").write_text(f"# Written by {source}. Do not edit: run it again.\n" + "---\n".join(map(dump, docs)))
+        (folder / "kustomization.yaml").write_text(dump({"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "namespace": self.space, "resources": ["manifestes.yaml"]}))
+        (folder / "appli.yaml").write_text(dump({"nom": self.name, **about, "espace": self.space, "service": self.names[self.front], "memoire": self.memory, "arretee": self.copies == 0, "secrets": sorted(self.secrets)}))
+
+    def report(self):
+        lines = [f"Images : {', '.join(i.split('@')[0] for i in self.images)}", f"Mémoire : {self.memory} Mio au plus",
+                 f"Données gardées : {', '.join(f'{k} ({v})' for k, v in sorted(self.volumes.items())) or 'aucune'}", f"Mots de passe créés : {', '.join(sorted(self.secrets)) or 'aucun'}"]
+        return lines + [f"⚠️ {w}" for w in dict.fromkeys(self.warnings)]
+
+
+# ── the catalogue and GitHub ──
+
+def catalogue():
+    return yaml.safe_load(REGISTER.read_text())
+
+
+def from_catalogue(name, address, vault, copies=1, pin=registry):
+    file = HERE / "catalogue" / f"{name}.yaml"
+    if not NAME.match(name) or not file.exists():
+        raise Refused(f"{name} n'est pas une application installable du catalogue")
+    return Application(name, yaml.safe_load(file.read_text()), {"ADRESSE": address, "DOMAINE": address.split(":")[0]}, pin, vault, copies)
+
+
+def github(path):
+    r = subprocess.run(["gh", "api", path, "-H", "Accept: application/vnd.github.raw+json"], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise Refused(f"GitHub ne donne pas {path.split('?')[0]}")
+    return r.stdout
+
+
+def from_github(repository, name, address, vault, pin=registry, read=github):
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,38}/[\w.-]{1,100}", repository) or ".." in repository:
+        raise Refused("dépôt attendu : proprietaire/depot")
+    about = json.loads(read(f"repos/{repository}"))
+    try:
+        ref = json.loads(read(f"repos/{repository}/releases/latest"))["tag_name"]
+    except Refused:
+        ref = about["default_branch"]
+    commit = json.loads(read(f"repos/{repository}/commits/{ref}"))["sha"]   # what was read is what is kept, even if the tag moves
+    files = [f["path"] for f in json.loads(read(f"repos/{repository}/git/trees/{commit}?recursive=1"))["tree"] if f["type"] == "blob"]
+    found = sorted((f for f in files if COMPOSE.match(f) and not NOT_THIS.search(f)), key=lambda f: (f.count("/"), len(f)))
+    if not found:
+        raise Refused("ce dépôt n'a pas de fichier Compose : demande à OpenCode de préparer l'application (coder_lancer)")
+    why = None
+    for file in found[:6]:   # the simplest first; the first one that can be installed is the right one
+        folder = file.rpartition("/")[0]
+        example = next((f for f in files if f.rpartition("/")[0] == folder and EXAMPLE.search(f)), None)
+        given = dict(re.findall(r"^\s*(?:export\s+)?(\w+)=[\"']?([^\"'\n#]*?)[\"']?\s*(?:#.*)?$", read(f"repos/{repository}/contents/{example}?ref={commit}"), re.M)) if example else {}
+        try:
+            compose = yaml.safe_load(read(f"repos/{repository}/contents/{file}?ref={commit}"))
+            app = Application(name, compose, {**given, "ADRESSE": address, "DOMAINE": address.split(":")[0]}, pin, vault)
+            break
+        except yaml.YAMLError:
+            why = why or f"{file} est illisible"
+        except Refused as e:
+            why = why or f"{file} : {e}"
+    else:
+        raise Refused(why)
+    licence = (about.get("license") or {}).get("spdx_id") or "inconnue"
+    if licence not in OSI:
+        app.warnings.append(f"licence à vérifier : {licence}")
+    if about.get("archived"):
+        app.warnings.append("projet archivé : plus aucune mise à jour")
+    return app, {"source": f"https://github.com/{repository}/blob/{commit}/{file}", "titre": about["name"], "role": "", "version": ref}
+
+
+# ── this repository ──
+
+def installed():
+    return {f.parent.name: yaml.safe_load(f.read_text()) for f in sorted(ROOT.glob("apps/*/appli.yaml"))}
+
+
+def flux():
+    """One Flux Kustomization per application installed this way: one that fails holds nobody else back."""
+    apps = installed()
+    entry = lambda n: {"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "metadata": {"name": f"app-{n}", "namespace": "flux-system"}, "spec": {
+        "interval": "10m", "path": f"./apps/{n}", "prune": True, "wait": False, "sourceRef": {"kind": "GitRepository", "name": "serveur-maison"}}}
+    docs = [{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "applications", "namespace": "flux-system"}, "data": {"noms": " ".join(apps)}}, *map(entry, apps)]
+    (HERE / "flux/applications.yaml").write_text("# Written by platform/applications/appli. Do not edit: run it again.\n" + "---\n".join(yaml.safe_dump(d, sort_keys=False) for d in docs))
+
+
+def tile(name, about, address):
+    file = ROOT / "platform/flux/socle/hub/tuiles.json"
+    tiles = [t for t in json.loads(file.read_text()) if t.get("appli") != name]
+    if not about["arretee"]:
+        tiles.append({"name": about["titre"], "description": f"{about['role'] or 'Application'} (Tailscale)", "href": f"https://{address}:{about['acces']}", "icon": ICONS.get(name, name) if name in catalogue() else "docker", "appli": name})
+    file.write_text("[\n" + ",\n".join("  " + json.dumps(t, ensure_ascii=False) for t in tiles) + "\n]\n")
+
+
+def register(app, about, address):
+    """apps/NAME and the three places that list the applications."""
+    folder = ROOT / "apps" / app.name
+    if folder.exists() and not (folder / "appli.yaml").exists():
+        raise Refused(f"{app.name} existe déjà, géré autrement")
+    app.write(folder, about)
+    (folder / "CONTEXT.md").write_text(
+        f"# {app.name}: {about['titre']}\n\nOne job: {about['titre']}, installed by `platform/applications/appli` (namespace `{app.space}`, Flux).\n\n## Inputs\n- Reference: `appli.yaml` (source, private port, state)\n\n"
+        f"## Facts an agent cannot derive from the files\n- `manifestes.yaml` is written by the tool, from [its Compose file]({about['source'] if about['source'].startswith('https') else '../../' + about['source']}): change that, then run the tool again.\n"
+        f"- Only on the tailnet, port {about['acces']} of the server. Its passwords are in OpenBao, `secret/apps/{app.space}`.\n\n## Check\n`k3s kubectl -n {app.space} get deploy`: everything available.\n")
+    rotation = ROOT / "platform/flux/socle/openbao/rotation/secrets.yaml"
+    text = rotation.read_text().rstrip("\n") + "\n"
+    for k in sorted(app.secrets):
+        if f"  {app.space}/{k}:" not in text:
+            text += f"  {app.space}/{k}: l'application la garde aussi dans ses données ; à changer dans les deux\n"
+    rotation.write_text(text)
+    flux()
+    tile(app.name, yaml.safe_load((folder / "appli.yaml").read_text()), address)
+
+
+def free_port(name):
+    apps = installed()
+    taken = {a["acces"] for a in apps.values()}
+    return apps[name]["acces"] if name in apps else next(p for p in range(FIRST_PORT, FIRST_PORT + 500) if p not in taken)
+
+
+def switch(name, stopped, address):
+    folder = ROOT / "apps" / name
+    if name not in installed():
+        raise Refused(f"{name} n'est pas une application installée par le bot")
+    about = yaml.safe_load((folder / "appli.yaml").read_text())
+    about["arretee"] = stopped
+    text = (folder / "manifestes.yaml").read_text()
+    (folder / "manifestes.yaml").write_text(re.sub(r"^  replicas: \d$", f"  replicas: {int(not stopped)}", text, flags=re.M))
+    (folder / "appli.yaml").write_text(yaml.safe_dump(about, sort_keys=False, allow_unicode=True, width=200))
+    tile(name, about, address)
+
+
+def room(need, kubectl=("k3s", "kubectl")):
+    """Free memory (MiB) on the best machine that holds volumes, measured now, 10 % left aside."""
+    ask = lambda *c: subprocess.run([*kubectl, *c], capture_output=True, text=True, check=True, timeout=60).stdout
+    nodes = {n["metadata"]["name"] for n in json.loads(ask("get", "nodes", "-l", f"{STORAGE}=true", "-o", "json"))["items"]}
+    free = 0
+    for line in ask("top", "nodes", "--no-headers").splitlines():
+        node, _, _, used, percent = line.split()[:5]
+        if node in nodes and percent.rstrip("%").isdigit() and int(percent.rstrip("%")):
+            used = int(re.sub(r"\D", "", used))
+            free = max(free, int(used * 100 / int(percent.rstrip("%")) * 0.9 - used))
+    if need > free:
+        raise Refused(f"pas assez de mémoire : il faut {need} Mio, la meilleure machine de stockage en a {free} de libres")
+    return free
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("quoi", choices=["liste", "rendre", "ajouter", "cloner", "arreter", "demarrer", "place"])
+    p.add_argument("noms", nargs="*")
+    p.add_argument("--vers", type=pathlib.Path)
+    p.add_argument("--adresse", default="localhost")
+    p.add_argument("--port", type=int, default=FIRST_PORT, help="rendre: the port of --adresse it will answer on")
+    p.add_argument("--libere", help="place: an installed application that stops, its memory counts as free")
+    p.add_argument("--coffre", choices=["openbao", "direct"], default="openbao")
+    a = p.parse_args()
+    if a.quoi == "liste":
+        for n, d in catalogue().items():
+            print(f"{n:14} {d['role']:14} {d.get('memoire', 0):>5} Mio  {d['titre']}{'  (déjà en service)' if d.get('deja') else ''}")
+        return
+    if len(a.noms) != (2 if a.quoi == "cloner" else 1):
+        p.error("nom manquant")
+    if a.quoi == "place":
+        name = a.noms[0]
+        need = installed()[name]["memoire"] if name in installed() else catalogue()[name]["memoire"]
+        gone = installed().get(a.libere or "")
+        need -= gone["memoire"] // 2 if gone and not gone["arretee"] else 0   # it seldom uses all it may
+        return print(f"{room(need)} Mio libres pour {need} demandés")
+    if a.quoi in ("arreter", "demarrer"):
+        return switch(a.noms[0], a.quoi == "arreter", a.adresse)
+    if a.quoi == "cloner":
+        name = a.noms[1]
+        if (ROOT / "apps" / name).exists() or name in catalogue():
+            raise Refused(f"le nom {name} est déjà pris")
+        port = free_port(name)
+        app, about = from_github(a.noms[0], name, f"{a.adresse}:{port}", a.coffre)
+        register(app, {**about, "acces": port}, a.adresse)
+    else:
+        name = a.noms[0]
+        entry = catalogue().get(name) or {}
+        port = free_port(name) if a.quoi == "ajouter" else a.port
+        app = from_catalogue(name, f"{a.adresse}:{port}", a.coffre)
+        about = {"source": f"platform/applications/catalogue/{name}.yaml", "titre": entry["titre"], "role": entry["role"], "acces": port}
+        if a.quoi == "ajouter":
+            register(app, about, a.adresse)
+        else:
+            app.write(a.vers or p.error("--vers manquant"), about)
+    print("\n".join(app.report()))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refused as e:
+        sys.exit(f"refusé : {e}")

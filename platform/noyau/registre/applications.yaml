@@ -1,0 +1,33 @@
+# The catalogue: what the owner may install by asking the bot, by the need it answers (`role`). Two applications with the same
+# role can take each other's place. Read by the kernel (names, the mini-app), platform/applications/appli and installation/installer.sh.
+#   memoire  the most it uses, MiB; the sum of its Compose file (platform/applications/catalogue/<name>.yaml), checked by the CI
+#   usages   who it is recommended to: personnel, pro, entrepreneur, famille
+#   deja     in service before the catalogue, installed another way: shown, never touched by the bot
+immich:
+  {titre: Immich, role: photos, usages: [personnel, famille], licence: AGPL-3.0, memoire: 5248, depot: immich-app/immich, resume: "Comme iCloud Photos : sauvegarde du téléphone, visages, recherche"}
+photoprism:
+  {titre: PhotoPrism, role: photos, usages: [personnel, famille], licence: AGPL-3.0, memoire: 2048, depot: photoprism/photoprism, resume: "Comme iCloud Photos, plus léger, sans application mobile officielle"}
+nextcloud:
+  {titre: Nextcloud, role: fichiers, usages: [personnel, pro, famille, entrepreneur], licence: AGPL-3.0, memoire: 1408, depot: nextcloud/docker, resume: "Comme iCloud Drive : fichiers, agenda, contacts"}
+mailflare:
+  {titre: Mailflare, role: mail, usages: [pro, entrepreneur], licence: AGPL-3.0, deja: true, resume: "Mail et messageries dans une seule boîte"}
+dolibarr:
+  {titre: Dolibarr, role: erp, usages: [entrepreneur, pro], licence: GPL-3.0, memoire: 1024, depot: Dolibarr/dolibarr, resume: "Devis, factures, clients, stock : simple et léger"}
+odoo:
+  {titre: Odoo Community, role: erp, usages: [entrepreneur], licence: LGPL-3.0, memoire: 2048, depot: odoo/odoo, resume: "Gestion complète, plus lourde, par modules"}
+affine:
+  {titre: AFFiNE, role: notes, usages: [personnel, pro, entrepreneur], licence: MIT, deja: true, resume: "Notes, tableaux blancs, documents"}
+memos:
+  {titre: Memos, role: notes, usages: [personnel, pro], licence: MIT, memoire: 256, depot: usememos/memos, resume: "Notes rapides, très léger"}
+vaultwarden:
+  {titre: Vaultwarden, role: mots de passe, usages: [personnel, pro, famille, entrepreneur], licence: AGPL-3.0, memoire: 256, depot: dani-garcia/vaultwarden, resume: "Coffre de mots de passe, compatible Bitwarden"}
+paperless:
+  {titre: Paperless-ngx, role: papiers, usages: [personnel, pro, famille, entrepreneur], licence: GPL-3.0, memoire: 1152, depot: paperless-ngx/paperless-ngx, resume: "Numérise, range et retrouve les papiers"}
+actual:
+  {titre: Actual Budget, role: budget, usages: [personnel, famille], licence: MIT, memoire: 256, depot: actualbudget/actual, resume: "Budget du foyer, par enveloppes"}
+jellyfin:
+  {titre: Jellyfin, role: films, usages: [personnel, famille], licence: GPL-2.0, memoire: 1536, depot: jellyfin/jellyfin, resume: "Films, séries et musique à la maison"}
+element:
+  {titre: Element, role: messagerie, usages: [pro, famille], licence: AGPL-3.0, deja: true, resume: "Discussions privées (Matrix)"}
+penpot:
+  {titre: Penpot, role: design, usages: [pro, entrepreneur], licence: MPL-2.0, deja: true, resume: "Maquettes et design"}

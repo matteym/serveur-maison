@@ -1,0 +1,8 @@
+services:
+  jellyfin:
+    image: docker.io/jellyfin/jellyfin:12.4
+    x-memoire: 1536
+    x-disque: 100Gi
+    ports: ["8096:8096"]
+    volumes: ["./reglages:/config", "./films:/media"]
+    tmpfs: ["/cache"]

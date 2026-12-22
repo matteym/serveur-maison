@@ -1,0 +1,9 @@
+# Create your account at the first visit: the address is only on the tailnet, and invitations need no mail server.
+services:
+  vaultwarden:
+    image: docker.io/vaultwarden/server:1.38.0
+    x-memoire: 256
+    x-disque: 2Gi
+    ports: ["80:80"]
+    volumes: ["./donnees:/data"]
+    environment: {DOMAIN: "https://${ADRESSE}"}

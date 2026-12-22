@@ -1,0 +1,26 @@
+services:
+  nextcloud:
+    image: docker.io/library/nextcloud:35.0.4-apache
+    x-memoire: 1024
+    x-disque: 50Gi
+    ports: ["80:80"]
+    volumes: ["./fichiers:/var/www/html"]
+    environment:
+      POSTGRES_HOST: base
+      POSTGRES_DB: nextcloud
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: "${DB_PASSWORD}"
+      REDIS_HOST: cache
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: "${NEXTCLOUD_ADMIN_PASSWORD}"
+      NEXTCLOUD_TRUSTED_DOMAINS: "${ADRESSE}"
+      OVERWRITEHOST: "${ADRESSE}"
+      OVERWRITEPROTOCOL: https
+  base:
+    image: docker.io/library/postgres:17.12-alpine
+    x-memoire: 256
+    environment: {POSTGRES_USER: nextcloud, POSTGRES_DB: nextcloud, POSTGRES_PASSWORD: "${DB_PASSWORD}"}
+    volumes: ["base:/var/lib/postgresql/data"]
+  cache:
+    image: docker.io/valkey/valkey:9.2.2-alpine
+    x-memoire: 128

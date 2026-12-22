@@ -1,0 +1,7 @@
+services:
+  actual:
+    image: docker.io/actualbudget/actual-server:26.12.0
+    x-memoire: 256
+    x-disque: 2Gi
+    ports: ["5006:5006"]
+    volumes: ["./donnees:/data"]

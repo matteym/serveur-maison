@@ -1,0 +1,21 @@
+services:
+  dolibarr:
+    image: docker.io/dolibarr/dolibarr:24.0.4
+    x-memoire: 512
+    ports: ["80:80"]
+    volumes: ["./documents:/var/www/documents", "./modules:/var/www/html/custom"]
+    environment:
+      DOLI_DB_HOST: base
+      DOLI_DB_NAME: dolibarr
+      DOLI_DB_USER: dolibarr
+      DOLI_DB_PASSWORD: "${DB_PASSWORD}"
+      DOLI_ADMIN_LOGIN: admin
+      DOLI_ADMIN_PASSWORD: "${DOLI_ADMIN_PASSWORD}"
+      DOLI_URL_ROOT: "https://${ADRESSE}"
+      DOLI_COMPANY_COUNTRYCODE: FR
+      PHP_INI_DATE_TIMEZONE: Europe/Paris
+  base:
+    image: docker.io/library/mariadb:11.8.10
+    x-memoire: 512
+    environment: {MARIADB_DATABASE: dolibarr, MARIADB_USER: dolibarr, MARIADB_PASSWORD: "${DB_PASSWORD}", MARIADB_RANDOM_ROOT_PASSWORD: "1"}
+    volumes: ["base:/var/lib/mysql"]
